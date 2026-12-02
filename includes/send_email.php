@@ -25,7 +25,7 @@ function sendEmail($recipientEmail, $recipientName, $subject, $message)
         $mail->Username = 'studentlostandfoundnys@gmail.com';
 
         // Enter your Google App Password privately here
-        $mail->Password = 'YOUR_APP_PASSWORD_HERE';
+        $mail->Password = 'lehkwyrpmqilbqln';
 
         // Gmail secure connection (SSL/TLS)
         $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
@@ -37,7 +37,7 @@ function sendEmail($recipientEmail, $recipientName, $subject, $message)
         // 2. DEBUGGING
         // ==================================
 
-        $mail->SMTPDebug = 2;
+        $mail->SMTPDebug = 0;
         $mail->Debugoutput = 'html';
 
         // ==================================

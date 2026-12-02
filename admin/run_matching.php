@@ -3,6 +3,7 @@
 session_start();
 
 include("../config/db_connect.php");
+require_once("../includes/send_email.php");
 
 // Only administrators can run matching
 if (
@@ -21,8 +22,14 @@ if (empty($_SESSION["csrf_token"])) {
 
 $message = "";
 $created_matches = 0;
+$emails_sent = 0;
+$emails_failed = 0;
 
-// Calculate similarity between two pieces of text
+
+// ==========================================
+// 1. CALCULATE TEXT SIMILARITY
+// ==========================================
+
 function similarity($text1, $text2) {
 
     $words1 = preg_split('/[^a-z0-9]+/i', strtolower($text1));
@@ -54,29 +61,32 @@ function similarity($text1, $text2) {
 }
 
 
-// Calculate overall match score
+// ==========================================
+// 2. CALCULATE MATCH SCORE
+// ==========================================
+
 function calculateMatchScore($lost, $found) {
 
     $score = 0;
 
-    // Category comparison: 30 points
+    // Category: 30 points
     if (strcasecmp($lost["category"], $found["category"]) === 0) {
         $score += 30;
     }
 
-    // Item name comparison: 50 points
+    // Item name: 50 points
     $score += similarity(
         $lost["item_name"],
         $found["item_name"]
     ) * 0.50;
 
-    // Description comparison: 15 points
+    // Description: 15 points
     $score += similarity(
         $lost["description"],
         $found["description"]
     ) * 0.15;
 
-    // Location comparison: 5 points
+    // Location: 5 points
     $score += similarity(
         $lost["location"],
         $found["location"]
@@ -86,7 +96,131 @@ function calculateMatchScore($lost, $found) {
 }
 
 
-// Run matching only when the administrator submits the form
+// ==========================================
+// 3. SEND MATCH EMAIL NOTIFICATION
+// ==========================================
+
+function sendMatchEmail(
+    $conn,
+    $user_id,
+    $notification_id,
+    $match_id,
+    $lost_item,
+    $found_item,
+    $score,
+    &$emails_sent,
+    &$emails_failed
+) {
+
+    // Get student's email and name
+    $user_stmt = $conn->prepare("
+        SELECT full_name, email
+        FROM Users
+        WHERE user_id = ?
+        AND role = 'student'
+        AND account_status = 'active'
+    ");
+
+    if (!$user_stmt) {
+        $emails_failed++;
+        return;
+    }
+
+    $user_stmt->bind_param("i", $user_id);
+    $user_stmt->execute();
+
+    $user_stmt->bind_result($full_name, $email);
+
+    if (!$user_stmt->fetch()) {
+        $user_stmt->close();
+        $emails_failed++;
+        return;
+    }
+
+    $user_stmt->close();
+
+    // Prepare email content
+    $subject = "Possible Item Match - Student Lost and Found System";
+
+    $safe_name = htmlspecialchars($full_name, ENT_QUOTES, "UTF-8");
+    $safe_lost = htmlspecialchars($lost_item, ENT_QUOTES, "UTF-8");
+    $safe_found = htmlspecialchars($found_item, ENT_QUOTES, "UTF-8");
+
+    $email_message = "
+        <h2>Possible Item Match Identified!</h2>
+
+        <p>Hello " . $safe_name . ",</p>
+
+        <p>
+            Our Student Lost-and-Found Management System
+            has identified a possible match involving your report.
+        </p>
+
+        <h3>Match Details</h3>
+
+        <p><strong>Lost Item:</strong> " . $safe_lost . "</p>
+
+        <p><strong>Found Item:</strong> " . $safe_found . "</p>
+
+        <p><strong>Match Score:</strong> " . $score . "%</p>
+
+        <p>
+            Please log in to your Student Lost-and-Found
+            account and review your notifications.
+        </p>
+
+        <p>
+            Remember: This is only a possible match.
+            You must verify ownership before an item is returned.
+        </p>
+
+        <p>
+            Regards,<br>
+            Student Lost and Found System
+        </p>
+    ";
+
+    // Send email
+    $sent = sendEmail(
+        $email,
+        $full_name,
+        $subject,
+        $email_message
+    );
+
+    // Update notification email status
+    $email_status = $sent ? "sent" : "failed";
+
+    $update_stmt = $conn->prepare("
+        UPDATE Notifications
+        SET email_status = ?
+        WHERE notification_id = ?
+    ");
+
+    if ($update_stmt) {
+
+        $update_stmt->bind_param(
+            "si",
+            $email_status,
+            $notification_id
+        );
+
+        $update_stmt->execute();
+        $update_stmt->close();
+    }
+
+    if ($sent) {
+        $emails_sent++;
+    } else {
+        $emails_failed++;
+    }
+}
+
+
+// ==========================================
+// 4. RUN AUTOMATIC MATCHING
+// ==========================================
+
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
     $token = $_POST["csrf_token"] ?? "";
@@ -127,7 +261,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $lost_reports = $lost_result->fetch_all(MYSQLI_ASSOC);
             $found_reports = $found_result->fetch_all(MYSQLI_ASSOC);
 
-            // Prepare database statements
+            // Prepare match statement
             $match_stmt = $conn->prepare("
                 INSERT IGNORE INTO Matches
                 (
@@ -139,6 +273,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                 VALUES (?, ?, 'pending', ?)
             ");
 
+            // Prepare notification statement
             $notification_stmt = $conn->prepare("
                 INSERT INTO Notifications
                 (
@@ -163,7 +298,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
                         $score = calculateMatchScore($lost, $found);
 
-                        // Only create matches with a score of 50 or more
+                        // Match threshold is 50
                         if ($score >= 50) {
 
                             $lost_id = (int)$lost["report_id"];
@@ -178,7 +313,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
                             if ($match_stmt->execute()) {
 
-                                // Only notify when a new match is created
+                                // Only process newly created matches
                                 if ($match_stmt->affected_rows === 1) {
 
                                     $match_id = $conn->insert_id;
@@ -189,27 +324,44 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                                     $notification_message =
                                         "A possible match has been identified for your item. Please review the details and verify ownership.";
 
-                                    // Notify owner of lost item
-                                    $notification_stmt->bind_param(
-                                        "iis",
+                                    // Prepare recipient list
+                                    $recipients = array_unique([
                                         $lost_user,
-                                        $match_id,
-                                        $notification_message
-                                    );
+                                        $found_user
+                                    ]);
 
-                                    $notification_stmt->execute();
+                                    // Create notification and send email
+                                    foreach ($recipients as $user_id) {
 
-                                    // Notify owner of found item if different student
-                                    if ($found_user !== $lost_user) {
-
+                                        // Insert in-website notification
                                         $notification_stmt->bind_param(
                                             "iis",
-                                            $found_user,
+                                            $user_id,
                                             $match_id,
                                             $notification_message
                                         );
 
-                                        $notification_stmt->execute();
+                                        if ($notification_stmt->execute()) {
+
+                                            $notification_id = $conn->insert_id;
+
+                                            // Send email to this student
+                                            sendMatchEmail(
+                                                $conn,
+                                                $user_id,
+                                                $notification_id,
+                                                $match_id,
+                                                $lost["item_name"],
+                                                $found["item_name"],
+                                                $score,
+                                                $emails_sent,
+                                                $emails_failed
+                                            );
+
+                                        } else {
+
+                                            $emails_failed++;
+                                        }
                                     }
 
                                     $created_matches++;
@@ -222,8 +374,10 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                 $match_stmt->close();
                 $notification_stmt->close();
 
-                $message = "Matching completed successfully. New potential matches created: "
-                    . $created_matches;
+                $message = "Matching completed successfully! "
+                    . "New potential matches: " . $created_matches
+                    . " | Emails sent: " . $emails_sent
+                    . " | Emails failed: " . $emails_failed;
 
                 $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
             }
@@ -321,7 +475,6 @@ button:hover {
 
 </header>
 
-
 <div class="container">
 
     <a href="dashboard.php" class="back">
@@ -376,5 +529,7 @@ button:hover {
 </html>
 
 <?php
+
 $conn->close();
-?>  
+
+?>
